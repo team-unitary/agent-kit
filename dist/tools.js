@@ -95,6 +95,17 @@ export function createUnitaryTools(opts = {}) {
     const maxMinutes = opts.maxMinutes ?? 1440;
     const waitMs = opts.waitMs ?? 10 * 60_000;
     let spent = 0;
+    /** What each rental opened here counted against the limit, so a rental that never started can give it back. */
+    const counted = new Map();
+    /** A cancelled rental was refunded in full: it no longer counts against this agent's limit. Returns true if it gave room back. */
+    const giveBack = (j) => {
+        const cost = counted.get(j.jobId);
+        if (j.status !== "cancelled" || cost === undefined)
+            return false;
+        counted.delete(j.jobId);
+        spent = Math.max(0, spent - cost);
+        return true;
+    };
     async function get(path, body) {
         const res = await fetchImpl(api + path, {
             method: body === undefined ? "GET" : "POST",
@@ -150,6 +161,7 @@ export function createUnitaryTools(opts = {}) {
         const q = await c.quote(listing.listingId, spec.minutes);
         const costCC = Number(q.cost);
         const r = await spend({ tool, action, gpu: listing.gpu, minutes: spec.minutes, costCC, args: a }, () => c.rent(spec));
+        counted.set(r.jobId, costCC);
         const base = { job_id: r.jobId, gpu: listing.gpu, minutes: spec.minutes, cost_cc: costCC, cost_usd: round(costCC * USD_PER_CC), tx: r.txHash };
         if (a.wait === false || waitMs === 0)
             return { ...base, status: "starting", next: "call unitary_job_status until it is running" };
@@ -158,6 +170,11 @@ export function createUnitaryTools(opts = {}) {
             return { ...base, status: "running", access };
         }
         catch (e) {
+            // Already cancelled: everything was refunded, so it does not count against the limit either.
+            const now = await c.job(r.jobId).catch(() => undefined);
+            if (now && giveBack(now)) {
+                return { ...base, status: "cancelled", detail: "the machine could not be started; all credits were refunded and this agent's limit was given back", limit_left_cc: round(maxSpend - spent, 2), next: "try another GPU" };
+            }
             // The credits are already locked: say so, and say what happens to them.
             return { ...base, status: "not_running_yet", detail: e.message, next: "call unitary_job_status; a machine that never starts is cancelled and refunded in full" };
         }
@@ -363,6 +380,8 @@ export function createUnitaryTools(opts = {}) {
             execute: async (a) => {
                 const c = wallet();
                 const j = await c.job(jobId(a));
+                if (giveBack(j))
+                    return { ...jobView(j), note: "never started: all credits were refunded and this agent's limit was given back", limit_left_cc: round(maxSpend - spent, 2) };
                 return j.status === "running" ? { ...jobView(j), access: await c.access(j.jobId) } : jobView(j);
             },
         },
